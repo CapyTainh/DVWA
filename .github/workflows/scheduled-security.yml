@@ -23,11 +23,48 @@ jobs:
         with:
           persist-credentials: false
 
-      # --- 1. Semgrep CE (Native GitHub SARIF + Staged for MCP) ---
+      # --- 1. Semgrep CE (Enriched Native SARIF for GitHub + Staged for MCP) ---
       - name: Semgrep CE SAST Scan
         run: |
           pip install semgrep
-          semgrep scan --config auto --json-output=semgrep-results.json --sarif-output=semgrep-results.sarif
+          semgrep scan --config auto --metrics=off --json-output=semgrep-results.json --sarif-output=semgrep-results.sarif
+
+      - name: Enrich Semgrep SARIF Severities & Human-Readable Titles
+        if: always() && hashFiles('semgrep-results.sarif') != ''
+        run: |
+          python3 - << 'EOF'
+          import json, re
+
+          sarif = json.load(open("semgrep-results.sarif", encoding="utf-8"))
+          HIGH_IMPACT_CWES = {"78", "79", "89", "94", "502", "611", "798", "918"}
+          CRIT_IMPACT_CWES = {"78", "89", "94", "502"}
+
+          for run in sarif.get("runs") or []:
+              for rule in ((run.get("tool") or {}).get("driver") or {}).get("rules") or []:
+                  rid = rule.get("id", "")
+                  props = rule.setdefault("properties", {})
+                  tags = props.get("tags") or []
+                  cwes = [re.search(r"(\d+)", t).group(1) for t in tags if "cwe-" in t.lower() and re.search(r"(\d+)", t)]
+                  level = ((rule.get("defaultConfiguration") or {}).get("level") or "warning").lower()
+
+                  # 1. Inject numeric security-severity so GitHub displays Critical/High/Medium/Low badges
+                  if any(c in CRIT_IMPACT_CWES for c in cwes) and level == "error":
+                      props["security-severity"] = "9.1"
+                  elif any(c in HIGH_IMPACT_CWES for c in cwes) or level == "error":
+                      props["security-severity"] = "7.8"
+                  elif level == "warning":
+                      props["security-severity"] = "5.3"
+                  else:
+                      props["security-severity"] = "2.5"
+
+                  # 2. Convert "Semgrep Finding: a.b.slug.slug" -> readable title + CWE
+                  slug = rid.split(".")[-1].replace("-", " ").replace("_", " ").title()
+                  cwe_suffix = f" (CWE-{cwes[0]})" if cwes else ""
+                  rule["shortDescription"] = {"text": f"{slug}{cwe_suffix}"}
+
+          with open("semgrep-results.sarif", "w", encoding="utf-8") as out:
+              json.dump(sarif, out, indent=2)
+          EOF
 
       - name: Upload Semgrep SARIF to GitHub Code Scanning
         if: always() && hashFiles('semgrep-results.sarif') != ''
@@ -79,7 +116,7 @@ jobs:
           path: 'DVWA-sbom.cdx.json'
           retention-days: 30
 
-      # --- 3. Container Image Scan (Runs automatically if a Dockerfile exists) ---
+      # --- 3. Container Image Scan (JSON staged for MCP -> DefectDojo deduplication) ---
       - name: Check for Dockerfile
         id: check_docker
         run: |
@@ -93,24 +130,6 @@ jobs:
         if: steps.check_docker.outputs.exists == 'true'
         continue-on-error: true
         run: docker build -t local-scan:ci .
-
-      - name: Trivy Container Image Scan (SARIF for GitHub)
-        if: steps.check_docker.outputs.exists == 'true'
-        continue-on-error: true
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: 'image'
-          image-ref: 'local-scan:ci'
-          severity: 'CRITICAL,HIGH'
-          format: 'sarif'
-          output: 'trivy-image.sarif'
-
-      - name: Upload Trivy Container SARIF to GitHub Code Scanning
-        if: always() && hashFiles('trivy-image.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: trivy-image.sarif
-          category: trivy-image
 
       - name: Trivy Container Image Scan (JSON for MCP)
         if: steps.check_docker.outputs.exists == 'true'
