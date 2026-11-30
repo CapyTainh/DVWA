@@ -29,7 +29,7 @@ jobs:
           pip install semgrep
           semgrep scan --config auto --json-output=semgrep-results.json --sarif-output=semgrep-results.sarif
 
-      - name: Enrich Semgrep SARIF Severities & Human-Readable Titles
+      - name: Enrich Semgrep SARIF Severities, Rule IDs & Human-Readable Titles
         if: always() && hashFiles('semgrep-results.sarif') != ''
         run: |
           python3 - << 'EOF'
@@ -39,9 +39,20 @@ jobs:
           HIGH_IMPACT_CWES = {"78", "79", "89", "94", "502", "611", "798", "918"}
           CRIT_IMPACT_CWES = {"78", "89", "94", "502"}
 
+          def clean_semgrep_id(rid: str) -> str:
+              parts = rid.split(".")
+              if len(parts) >= 2 and parts[-1] == parts[-2]:
+                  parts = parts[:-1]
+              return "semgrep/" + ".".join(parts)
+
           for run in sarif.get("runs") or []:
+              id_map = {}
               for rule in ((run.get("tool") or {}).get("driver") or {}).get("rules") or []:
-                  rid = rule.get("id", "")
+                  raw_rid = rule.get("id", "")
+                  new_rid = clean_semgrep_id(raw_rid)
+                  id_map[raw_rid] = new_rid
+                  rule["id"] = new_rid
+
                   props = rule.setdefault("properties", {})
                   tags = props.get("tags") or []
                   cwes = [re.search(r"(\d+)", t).group(1) for t in tags if "cwe-" in t.lower() and re.search(r"(\d+)", t)]
@@ -58,9 +69,14 @@ jobs:
                       props["security-severity"] = "2.5"
 
                   # 2. Convert "Semgrep Finding: a.b.slug.slug" -> readable title + CWE
-                  slug = rid.split(".")[-1].replace("-", " ").replace("_", " ").title()
+                  slug = new_rid.split(".")[-1].replace("-", " ").replace("_", " ").title()
                   cwe_suffix = f" (CWE-{cwes[0]})" if cwes else ""
                   rule["shortDescription"] = {"text": f"{slug}{cwe_suffix}"}
+
+              for res in run.get("results") or []:
+                  old_id = res.get("ruleId", "")
+                  if old_id in id_map:
+                      res["ruleId"] = id_map[old_id]
 
           with open("semgrep-results.sarif", "w", encoding="utf-8") as out:
               json.dump(sarif, out, indent=2)
@@ -142,7 +158,7 @@ jobs:
           format: 'json'
           output: 'trivy-image-results.json'
 
-      # --- 4. Checkov (Native GitHub SARIF + JSON for MCP) ---
+      # --- 4. Checkov (Enriched Native GitHub SARIF + JSON for MCP) ---
       - name: Checkov IaC, Dockerfile & CI/CD Scan
         uses: bridgecrewio/checkov-action@v12
         with:
@@ -150,6 +166,34 @@ jobs:
           output_format: sarif,json
           output_file_path: checkov-reports
           soft_fail: true
+
+      - name: Enrich Checkov SARIF Severities for GitHub Code Scanning
+        if: always() && hashFiles('checkov-reports/results_sarif.sarif') != ''
+        run: |
+          python3 - << 'EOF'
+          import json
+
+          sarif_path = "checkov-reports/results_sarif.sarif"
+          sarif = json.load(open(sarif_path, encoding="utf-8"))
+
+          for run in sarif.get("runs") or []:
+              for rule in ((run.get("tool") or {}).get("driver") or {}).get("rules") or []:
+                  rid = (rule.get("id") or "").upper()
+                  desc = ((rule.get("shortDescription") or {}).get("text") or "").lower()
+                  props = rule.setdefault("properties", {})
+
+                  if "SECRET" in rid or "PRIVILEGED" in desc or "HOST" in desc:
+                      props["security-severity"] = "9.1"   # Critical
+                  elif "ROOT" in desc or "USER" in desc or "SUDO" in desc or "ADD" in desc:
+                      props["security-severity"] = "7.5"   # High
+                  elif "HEALTHCHECK" in desc or "UPDATE" in desc or "PIN" in desc:
+                      props["security-severity"] = "3.5"   # Low
+                  else:
+                      props["security-severity"] = "5.3"   # Medium
+
+          with open(sarif_path, "w", encoding="utf-8") as out:
+              json.dump(sarif, out, indent=2)
+          EOF
 
       - name: Upload Checkov SARIF to GitHub Code Scanning
         if: always() && hashFiles('checkov-reports/results_sarif.sarif') != ''
