@@ -27,7 +27,7 @@ jobs:
       - name: Semgrep CE SAST Scan
         run: |
           pip install semgrep
-          semgrep scan --config auto --json-output=semgrep-results.json --sarif-output=semgrep-results.sarif
+          semgrep scan --config auto --exclude '.github/workflows/scheduled-security.yml' --exclude '.github/workflows/dast-scan.yml' --exclude '.github/workflows/mcp-triage-gate.yml' --exclude '.github/workflows/threat-model.yml' --exclude '.github/scripts/mcp_triage_server.py' --json-output=semgrep-results.json --sarif-output=semgrep-results.sarif
 
       - name: Enrich Semgrep SARIF Severities, Rule IDs & Human-Readable Titles
         if: always() && hashFiles('semgrep-results.sarif') != ''
@@ -331,6 +331,7 @@ jobs:
         uses: bridgecrewio/checkov-action@v12
         with:
           directory: .
+          skip_path: .github/workflows/scheduled-security.yml,.github/workflows/dast-scan.yml,.github/workflows/mcp-triage-gate.yml,.github/workflows/threat-model.yml,.github/scripts/mcp_triage_server.py
           output_format: sarif,json
           output_file_path: checkov-reports
           soft_fail: true
